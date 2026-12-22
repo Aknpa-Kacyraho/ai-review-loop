@@ -63,73 +63,101 @@ const CONTEXT_LIMIT_PATTERN_SOURCE =
   "此对话已达到最大长度|达到最大长度|对话长度上限|" +
   "上下文窗口已满|对话记忆已满|上下文已满|对话已满|对话过长|对话太长";
 
+function looksLikeReviewPayload(text) {
+  const value = String(text || "").trim();
+  if (!value) return false;
+  if (/^\s*\{/.test(value)) return true;
+  const fenced = value.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fenced) {
+    try {
+      JSON.parse(fenced[1]);
+      return true;
+    } catch (error) {}
+  }
+  return /"review_run_id"|"schema_version"|"decision"\s*:/.test(value);
+}
+
 function isContextLimitText(text) {
   const value = String(text || "").trim();
-  if (!value || value.length > 1000) return false;
-  if (/^\s*\{/.test(value)) return false;
+  if (!value || value.length > 1500) return false;
+  if (looksLikeReviewPayload(value)) return false;
   return new RegExp(CONTEXT_LIMIT_PATTERN_SOURCE, "i").test(value);
 }
 
-async function readContextLimitNotice() {
+async function readContextLimitNotice(includePageLines = true) {
   try {
-    return await page.evaluate((source) => {
-      const pattern = new RegExp(source, "i");
-      const hits = [];
-      const add = (text, where) => {
-        const value = String(text || "").trim();
-        if (!value || hits.length >= 5) return;
-        if (pattern.test(value)) {
-          hits.push({ where, text: value.slice(0, 300) });
+    return await page.evaluate(
+      ({ source, withPageLines }) => {
+        const pattern = new RegExp(source, "i");
+        const hits = [];
+        const add = (text, where) => {
+          const value = String(text || "").trim();
+          if (!value || hits.length >= 5) return;
+          if (pattern.test(value)) {
+            hits.push({ where, text: value.slice(0, 300) });
+          }
+        };
+
+        for (const el of document.querySelectorAll('[role="alert"], [role="status"], [data-testid*="toast"]')) {
+          if (el.getClientRects().length === 0) continue;
+          add(el.innerText || el.textContent, "alert");
         }
-      };
 
-      for (const el of document.querySelectorAll('[role="alert"], [role="status"], [data-testid*="toast"]')) {
-        if (el.getClientRects().length === 0) continue;
-        add(el.innerText || el.textContent, "alert");
-      }
-
-      const turns = [...document.querySelectorAll("[data-turn-key]")];
-      const lastTurn = turns.length ? turns[turns.length - 1] : null;
-      if (lastTurn) {
-        const lastText = (lastTurn.innerText || "").trim();
-        if (lastText.length <= 700 && !/REVIEW_RUN_ID|PACKET_END/.test(lastText)) {
-          add(lastText, "last_turn");
+        const turns = [...document.querySelectorAll("[data-turn-key]")];
+        const lastTurn = turns.length ? turns[turns.length - 1] : null;
+        if (lastTurn) {
+          const assistantNodes = [
+            ...lastTurn.querySelectorAll(
+              '[data-final-response], [data-chatgpt-assistant-response], [data-message-author-role="assistant"]'
+            ),
+          ].filter(
+            (node, index, nodes) => !nodes.some((other) => other !== node && other.contains(node))
+          );
+          for (const node of assistantNodes) {
+            const text = (node.innerText || "").trim();
+            if (!text || text.length > 1500) continue;
+            if (/^\s*\{/.test(text) || /"review_run_id"|"decision"\s*:/.test(text)) continue;
+            add(text, "last_turn_assistant");
+          }
+          for (const el of lastTurn.querySelectorAll('[class*="text-red"], [class*="error"], [role="alert"]')) {
+            add(el.innerText || el.textContent, "last_turn_error");
+          }
         }
-        for (const el of lastTurn.querySelectorAll('[class*="text-red"], [class*="error"], [role="alert"]')) {
-          add(el.innerText || el.textContent, "last_turn_error");
+
+        const composer = document.querySelector('div[contenteditable="true"]');
+        if (composer) {
+          const area = composer.closest("form") || composer.parentElement;
+          const areaText = area ? (area.innerText || "").replace(composer.innerText || "", "") : "";
+          if (areaText.trim().length <= 1500) add(areaText, "composer_area");
         }
-      }
 
-      const composer = document.querySelector('div[contenteditable="true"]');
-      if (composer) {
-        const area = composer.closest("form") || composer.parentElement;
-        const areaText = area ? (area.innerText || "").replace(composer.innerText || "", "") : "";
-        if (areaText.trim().length <= 1500) add(areaText, "composer_area");
-      }
+        if (withPageLines) {
+          const seen = new Set(hits.map((hit) => hit.text));
+          const excluded = [
+            ...turns,
+            ...document.querySelectorAll(
+              'header, nav, aside, [role="navigation"], [data-testid*="sidebar"], [data-testid*="history"]'
+            ),
+          ];
+          if (composer) excluded.push(composer);
+          const lines = (document.body.innerText || "")
+            .split("\n")
+            .map((line) => line.trim())
+            .filter((line) => line.length > 0 && line.length <= 300);
+          for (const line of lines) {
+            if (!pattern.test(line) || seen.has(line)) continue;
+            const excludedLine = excluded.some((el) => (el.innerText || "").includes(line));
+            if (excludedLine) continue;
+            hits.push({ where: "page", text: line });
+            seen.add(line);
+            if (hits.length >= 5) break;
+          }
+        }
 
-      const seen = new Set(hits.map((hit) => hit.text));
-      const excluded = [
-        ...turns,
-        ...document.querySelectorAll(
-          'nav, aside, [role="navigation"], [data-testid*="sidebar"], [data-testid*="history"]'
-        ),
-      ];
-      if (composer) excluded.push(composer);
-      const lines = (document.body.innerText || "")
-        .split("\n")
-        .map((line) => line.trim())
-        .filter((line) => line.length > 0 && line.length <= 300);
-      for (const line of lines) {
-        if (!pattern.test(line) || seen.has(line)) continue;
-        const excludedLine = excluded.some((el) => (el.innerText || "").includes(line));
-        if (excludedLine) continue;
-        hits.push({ where: "page", text: line });
-        seen.add(line);
-        if (hits.length >= 5) break;
-      }
-
-      return { found: hits.length > 0, hits };
-    }, CONTEXT_LIMIT_PATTERN_SOURCE);
+        return { found: hits.length > 0, hits };
+      },
+      { source: CONTEXT_LIMIT_PATTERN_SOURCE, withPageLines: includePageLines }
+    );
   } catch (error) {
     return { found: false, hits: [] };
   }
@@ -161,13 +189,36 @@ function sameConversationUrl(actual, expected) {
 }
 
 async function readConversationRecord() {
+  let raw = "";
   try {
-    const raw = await files.read("review-conversation.json", "utf8");
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== "object") return null;
-    return parsed;
+    raw = await files.read("review-conversation.json", "utf8");
   } catch (error) {
-    return null;
+    const message = String(error);
+    if (/does not exist|ENOENT|not found|no such file/i.test(message)) {
+      return { ok: true, record: null };
+    }
+    return {
+      ok: false,
+      code: "CONVERSATION_RECORD_INVALID",
+      detail: { reason: message },
+    };
+  }
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return {
+        ok: false,
+        code: "CONVERSATION_RECORD_INVALID",
+        detail: { reason: "expected a JSON object" },
+      };
+    }
+    return { ok: true, record: parsed };
+  } catch (error) {
+    return {
+      ok: false,
+      code: "CONVERSATION_RECORD_INVALID",
+      detail: { reason: "invalid JSON" },
+    };
   }
 }
 
@@ -251,16 +302,29 @@ async function openFixedConversation(url) {
 }
 
 async function openNewConversation() {
-  await page.goto("https://chatgpt.com/", { waitUntil: "domcontentloaded", timeout: 30000 });
-  await page.waitForSelector('div[contenteditable="true"]', { state: "visible", timeout: 15000 });
+  try {
+    await page.goto("https://chatgpt.com/", { waitUntil: "domcontentloaded", timeout: 30000 });
+    await page.waitForSelector('div[contenteditable="true"]', { state: "visible", timeout: 15000 });
+  } catch (error) {
+    let pageHint = "";
+    try {
+      pageHint = await page.evaluate(() => (document.body.innerText || "").slice(0, 400));
+    } catch (hintError) {}
+    return {
+      ok: false,
+      code: "NEW_CONVERSATION_FAILED",
+      detail: { reason: String(error), page_hint: pageHint },
+    };
+  }
   const button = await clickNewChat();
   await page.waitForTimeout(1200);
   const state = await readChatState();
-  return { button, state };
+  return { ok: true, button, state };
 }
 
 async function switchToNewConversationForContextLimit(phase, detail = {}) {
   const opened = await openNewConversation();
+  if (!opened.ok) return opened;
   newChatButton = opened.button;
   baseline = opened.state;
   if (!baseline.hasComposer) {
@@ -411,10 +475,39 @@ async function readExchange(turnKey, includeText = false) {
     }
 
     const exchangeText = exchange.innerText || "";
+    const userNodes = [...exchange.querySelectorAll('[data-conversation-role="user"]')];
+    const stopPattern = /你已停止生成|You stopped generating|Stopped generating/i;
+    let nonContentText = "";
+    const walker = document.createTreeWalker(exchange, NodeFilter.SHOW_TEXT);
+    let textNode = walker.nextNode();
+    while (textNode) {
+      const parent = textNode.parentElement;
+      if (parent) {
+        const inUser = userNodes.some((node) => node.contains(parent));
+        const inFinal = finals.some((node) => node.contains(parent));
+        if (!inUser && !inFinal) nonContentText += " " + (textNode.textContent || "");
+      }
+      textNode = walker.nextNode();
+    }
+    let stopped = stopPattern.test(nonContentText);
+    if (!stopped) {
+      for (const node of finals) {
+        const text = (node.innerText || "").trim();
+        if (
+          text.length <= 200 &&
+          !/^\s*\{/.test(text) &&
+          !/"review_run_id"|"decision"\s*:/.test(text) &&
+          stopPattern.test(text)
+        ) {
+          stopped = true;
+          break;
+        }
+      }
+    }
     return {
       found: true,
       exchangeTextLen: exchangeText.length,
-      stopped: /你已停止生成|You stopped generating|Stopped generating/i.test(exchangeText),
+      stopped,
       rawFinalCount: rawFinals.length,
       finalCount: finals.length,
       finals: finalInfos,
@@ -549,8 +642,8 @@ async function sendPacketAndWaitForExchange() {
     while (Date.now() < userDeadline) {
       userExchange = await findUserExchange(runId);
       if (userExchange.count > 0) break;
-      if (Date.now() - lastNoticeCheck >= 1000) {
-        const notice = await readContextLimitNotice();
+      if (Date.now() - lastNoticeCheck >= 2000) {
+        const notice = await readContextLimitNotice(false);
         if (notice.found) {
           contextNotice = notice;
           break;
@@ -655,15 +748,14 @@ async function waitForAssistantResponse() {
     if (
       (!final || final.textLen === 0) &&
       sample.stopCount === 0 &&
-      Date.now() - lastNoticeCheck >= 3000
+      Date.now() - lastNoticeCheck >= 5000
     ) {
       lastNoticeCheck = Date.now();
-      const notice = await readContextLimitNotice();
+      const notice = await readContextLimitNotice(false);
       if (notice.found) {
         return {
           ok: false,
           code: "CONTEXT_LIMIT_REACHED",
-          contextLimit: true,
           detail: { phase: "during_wait", notice: notice.hits, last_sample: sample },
         };
       }
@@ -781,7 +873,11 @@ async function waitForAssistantResponse() {
   return { ok: true, extracted, finalText };
 }
 
-const conversationRecord = await readConversationRecord();
+const conversationState = await readConversationRecord();
+if (!conversationState.ok) {
+  return await fail(conversationState.code, conversationState.detail || {});
+}
+const conversationRecord = conversationState.record;
 const storedConversationUrl =
   conversationRecord && conversationRecord.mode !== "new"
     ? normalizeConversationUrl(conversationRecord.url)
@@ -810,11 +906,19 @@ if (storedConversationUrl) {
       detail: fixed.detail || "",
       notice: fixed.notice || [],
     });
+    if (fixed.reason === "CONVERSATION_CONTEXT_FULL") {
+      pushState("CONTEXT_LIMIT_DETECTED", {
+        phase: "before_send",
+        conversation_url: storedConversationUrl,
+        notice: fixed.notice || [],
+      });
+    }
   }
 }
 
 if (conversationMode !== "fixed") {
   const opened = await openNewConversation();
+  if (!opened.ok) return await fail(opened.code, opened.detail);
   newChatButton = opened.button;
   baseline = opened.state;
   if (!baseline.hasComposer) {
@@ -881,7 +985,13 @@ while (true) {
 
   const replied = await waitForAssistantResponse();
   if (!replied.ok) {
-    if (replied.contextLimit && conversationMode === "fixed" && contextLimitRetries === 0) {
+    if (
+      replied.contextLimit &&
+      replied.detail &&
+      replied.detail.phase === "assistant_notice" &&
+      conversationMode === "fixed" &&
+      contextLimitRetries === 0
+    ) {
       contextLimitRetries++;
       pushState("CONTEXT_LIMIT_DETECTED", { ...replied.detail, run_id: runId });
       const reset = await switchToNewConversationForContextLimit(replied.detail.phase, replied.detail);

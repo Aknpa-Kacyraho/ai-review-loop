@@ -54,7 +54,7 @@ docs/reviews/<task>/
 - 指定或切换固定对话：把 `review-conversation.json` 写成 `{"url": "https://chatgpt.com/c/<id>"}`；删除该文件或写成 `{"mode": "new"}` 则下一轮新建并记住新对话。该文件在 `%TEMP%` 下，是本机共用的固定对话；需要按项目隔离时，运行前改写成该项目的对话 URL。
 - 固定对话不要求为空。每轮仍用唯一的 `REVIEW_RUN_ID` / `PACKET_END` 定位本轮 exchange，历史轮次不会混入。
 - 固定对话加载失败（重定向、无法加载、composer 缺失）或上下文已满（页面出现长度上限/上下文窗口已满提示）时自动新建对话继续，并在 `review-run.json` 记录 `conversation_fallback_reason`（上下文满为 `CONVERSATION_CONTEXT_FULL`）；只有新对话确认发送后才覆盖 `review-conversation.json`，发送失败不会丢失原记录。
-- 发送过程中才触发上下文满：如果消息未发出（composer 仍保留内容）或助手只返回上限提示，会自动新建对话并重试一次；若新对话仍满或无法确认消息未发出，则返回 `CONTEXT_LIMIT_REACHED`，不会在状态不明时重发。
+- 发送过程中才触发上下文满：如果消息未发出（composer 仍保留内容）或助手只返回上限提示，会自动新建对话并重试一次；若新对话仍满、等待期间才出现上限提示或无法确认消息未发出，则返回 `CONTEXT_LIMIT_REACHED`，不会在状态不明时重发。
 - 固定对话会累积上下文；上下文满时脚本会自动切换新对话，也可按上面的方式手动切换。每轮评审包仍自带完整上下文，不依赖网页残留上下文。
 
 ## 流程
@@ -70,7 +70,7 @@ docs/reviews/<task>/
    ```
 3. **提交（纯文本）**：
    ```powershell
-   browse execute --file "<skill>/scripts/chatgpt-review.js" --timeoutMs=300000
+   browse execute --file "<skill>/scripts/chatgpt-review.js" --timeoutMs=900000
    ```
    **提交（带附件）**：`browse` 只允许上传 TEMP 文件根目录内的文件。先把附件复制到 `$env:TEMP`，再把 TEMP 内的绝对路径写入 `$env:TEMP\review-attachments.json`：
    ```powershell
@@ -80,7 +80,7 @@ docs/reviews/<task>/
    ["C:\\Users\\<you>\\AppData\\Local\\Temp\\<name>", "C:\\Users\\<you>\\AppData\\Local\\Temp\\<name2>"]
    ```
    ```powershell
-   browse execute --file "<skill>/scripts/chatgpt-review-attach.js" --timeoutMs=360000
+   browse execute --file "<skill>/scripts/chatgpt-review-attach.js" --timeoutMs=900000
    ```
    主脚本默认打开固定对话（不要求为空）；没有记录、固定对话不可用或上下文已满时才新建对话并校验为空；发送中触发上下文满且确认消息未发出时也会自动新建并重试一次。随后写入本轮 `REVIEW_RUN_ID` / `PACKET_END`，读回 composer 校验内容，再发送并确认 user turn 包含本轮 nonce；随后用 `[data-final-response]` 出现、停止按钮消失和文本稳定判定完成。失败返回 `ok:false`，并写 `review-run.json`；不要解析空文件或不完整回复。
 4. **保存回复与执行记录**：
@@ -132,7 +132,7 @@ docs/reviews/<task>/
 - `check-review-freshness.cjs` 发现 `STALE` 时，旧评审结果不得用于当前候选的 `APPROVE`；必须重新生成 manifest 和评审包。
 - 完成判定只认：本轮 exchange 内 `[data-final-response]` 存在、停止按钮消失、文本连续稳定。`data-talvt-turn-state` 仅作诊断，不参与完成判定。
 - 发送状态不明时绝不自动重发；仅上下文满且确认消息未发出（composer 仍保留内容）或助手只返回上限提示时，才自动换新对话重试一次。失败时保留页面、URL 和 `review-run.json`，人工检查后再用新的 `run_id` 重试；需要换对话时修改或删除 `$env:TEMP\review-conversation.json`。
-- 稳定失败码：`COMPOSER_NOT_FOUND`、`NEW_CONVERSATION_FAILED`、`PACKET_FILLED_MISMATCH`、`USER_MESSAGE_NOT_OBSERVED`、`USER_MESSAGE_IDENTITY_AMBIGUOUS`、`AMBIGUOUS`、`INTERRUPTED`、`DOM_CHANGED`、`INCONSISTENT`、`EMPTY_RESPONSE`、`TIMEOUT`、`UPLOAD_DISABLED`、`UPLOAD_FAILED`、`ATTACHMENTS_REQUIRED`、`ATTACHMENTS_INVALID`、`CONTEXT_LIMIT_REACHED`。
+- 稳定失败码：`COMPOSER_NOT_FOUND`、`NEW_CONVERSATION_FAILED`、`PACKET_FILLED_MISMATCH`、`USER_MESSAGE_NOT_OBSERVED`、`USER_MESSAGE_IDENTITY_AMBIGUOUS`、`AMBIGUOUS`、`INTERRUPTED`、`DOM_CHANGED`、`INCONSISTENT`、`EMPTY_RESPONSE`、`TIMEOUT`、`UPLOAD_DISABLED`、`UPLOAD_FAILED`、`ATTACHMENTS_REQUIRED`、`ATTACHMENTS_INVALID`、`CONTEXT_LIMIT_REACHED`、`CONVERSATION_RECORD_INVALID`。
 - `ok:false` 时不要解析 `review-response.md`，也不要把部分回复当成评审结论。
 
 ## 轮次与停止

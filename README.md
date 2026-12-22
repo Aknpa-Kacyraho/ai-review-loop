@@ -40,7 +40,7 @@ git clone https://github.com/Aknpa-Kacyraho/ai-review-loop.git ~/.config/opencod
 在 OpenCode 中加载 `ai-review-loop` skill，按 `SKILL.md` 的流程准备评审包并调用：
 
 ```powershell
-browse execute --file "<skill>/scripts/chatgpt-review.js" --timeoutMs=300000
+browse execute --file "<skill>/scripts/chatgpt-review.js" --timeoutMs=900000
 ```
 
 固定对话记录在 `$env:TEMP\review-conversation.json`：
@@ -48,6 +48,7 @@ browse execute --file "<skill>/scripts/chatgpt-review.js" --timeoutMs=300000
 - 指定已有对话：写入 `{"url": "https://chatgpt.com/c/<id>"}`；
 - 开新对话：删除该文件或写入 `{"mode": "new"}`；
 - 上下文满时脚本会自动切换新对话并记录 `CONVERSATION_CONTEXT_FULL`。
+- `review-conversation.json` 损坏或读取失败时返回 `CONVERSATION_RECORD_INVALID`，不会静默覆盖原记录。
 
 ## 目录
 
