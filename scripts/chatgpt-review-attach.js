@@ -165,6 +165,72 @@ async function readContextLimitNotice(includePageLines = true) {
   }
 }
 
+const ARCHIVED_NOTICE_PATTERN_SOURCE =
+  "此(?:聊天|对话|会话)(?:已|已经|已被|已经被)?归档|" +
+  "(?:该|本)(?:聊天|对话|会话)(?:已|已经|已被|已经被)?归档|" +
+  "This (?:chat|conversation) (?:is|has been|was) archived|" +
+  "To continue, please unarchive|" +
+  "Restore it to keep writing|" +
+  "要继续[，,]?请先取消归档";
+
+async function readArchivedNotice() {
+  try {
+    return await page.evaluate((source) => {
+      const pattern = new RegExp(source, "i");
+      const hits = [];
+      const seen = new Set();
+      const add = (text, where) => {
+        const value = String(text || "").replace(/\s+/g, " ").trim();
+        if (!value || value.length > 400 || hits.length >= 5) return;
+        const key = value.slice(0, 300);
+        if (!pattern.test(value) || seen.has(key)) return;
+        seen.add(key);
+        hits.push({ where, text: key });
+      };
+
+      for (const el of document.querySelectorAll('[role="alert"], [role="status"], [data-testid*="toast"]')) {
+        if (el.getClientRects().length === 0) continue;
+        add(el.innerText || el.textContent, "alert");
+      }
+
+      const turns = [...document.querySelectorAll("[data-turn-key]")];
+      const composers = [...document.querySelectorAll('div[contenteditable="true"]')];
+      const excluded = [
+        ...turns,
+        ...document.querySelectorAll(
+          'header, nav, aside, [role="navigation"], [data-testid*="sidebar"], [data-testid*="history"]'
+        ),
+        ...composers,
+      ];
+
+      for (const region of document.querySelectorAll(
+        "[data-thread-composer-backdrop], [data-thread-scroll-footer], .thread-composer-column"
+      )) {
+        for (const line of (region.innerText || "").split("\n")) {
+          const value = line.trim();
+          if (!value || value.length > 400 || !pattern.test(value)) continue;
+          const excludedLine = excluded.some((el) => (el.innerText || "").includes(value));
+          if (!excludedLine) add(value, "composer_banner");
+        }
+      }
+
+      for (const line of (document.body.innerText || "").split("\n")) {
+        const value = line.trim();
+        if (!value || value.length > 400 || seen.has(value.slice(0, 300)) || !pattern.test(value)) continue;
+        const excludedLine = excluded.some((el) => (el.innerText || "").includes(value));
+        if (excludedLine) continue;
+        hits.push({ where: "page", text: value.slice(0, 300) });
+        seen.add(value.slice(0, 300));
+        if (hits.length >= 5) break;
+      }
+
+      return { found: hits.length > 0, hits };
+    }, ARCHIVED_NOTICE_PATTERN_SOURCE);
+  } catch (error) {
+    return { found: false, hits: [] };
+  }
+}
+
 async function readComposerLen() {
   return await page.evaluate(() => {
     const composer = document.querySelector('div[contenteditable="true"]');
@@ -245,11 +311,47 @@ async function saveConversationRecord(value, mode) {
   }
 }
 
+async function waitForFixedConversationReady(timeoutMs = 20000) {
+  const deadline = Date.now() + timeoutMs;
+  while (true) {
+    const archived = await readArchivedNotice();
+    if (archived.found) return { kind: "archived", archived };
+    let composerReady = false;
+    try {
+      composerReady = await page.evaluate(() => {
+        const composer = document.querySelector('div[contenteditable="true"]');
+        return (
+          !!composer &&
+          composer.getClientRects().length > 0 &&
+          getComputedStyle(composer).visibility !== "hidden"
+        );
+      });
+    } catch (error) {
+      composerReady = false;
+    }
+    if (composerReady) return { kind: "composer" };
+    if (Date.now() >= deadline) return { kind: "timeout" };
+    try {
+      await page.waitForTimeout(400);
+    } catch (error) {
+      return { kind: "error", detail: String(error) };
+    }
+  }
+}
+
 async function openFixedConversation(url) {
   try {
     await page.goto(url, { waitUntil: "domcontentloaded", timeout: 30000 });
-    await page.waitForSelector('div[contenteditable="true"]', { state: "visible", timeout: 20000 });
   } catch (error) {
+    const archived = await readArchivedNotice();
+    if (archived.found) {
+      return {
+        ok: false,
+        reason: "CONVERSATION_ARCHIVED",
+        actual_url: page.url(),
+        notice: archived.hits,
+      };
+    }
     try {
       const notice = await readContextLimitNotice();
       if (notice.found) {
@@ -264,6 +366,41 @@ async function openFixedConversation(url) {
     return { ok: false, reason: "CONVERSATION_LOAD_FAILED", detail: String(error) };
   }
 
+  const ready = await waitForFixedConversationReady(20000);
+  if (ready.kind === "archived") {
+    return {
+      ok: false,
+      reason: "CONVERSATION_ARCHIVED",
+      actual_url: page.url(),
+      notice: ready.archived.hits,
+    };
+  }
+  if (ready.kind !== "composer") {
+    const archived = await readArchivedNotice();
+    if (archived.found) {
+      return {
+        ok: false,
+        reason: "CONVERSATION_ARCHIVED",
+        actual_url: page.url(),
+        notice: archived.hits,
+      };
+    }
+    const notice = await readContextLimitNotice();
+    if (notice.found) {
+      return {
+        ok: false,
+        reason: "CONVERSATION_CONTEXT_FULL",
+        actual_url: page.url(),
+        notice: notice.hits,
+      };
+    }
+    return {
+      ok: false,
+      reason: "CONVERSATION_LOAD_FAILED",
+      detail: ready.detail || "composer not visible within 20000ms",
+    };
+  }
+
   const actualUrl = page.url();
   if (!sameConversationUrl(actualUrl, url)) {
     return { ok: false, reason: "CONVERSATION_REDIRECTED", actual_url: actualUrl };
@@ -273,6 +410,16 @@ async function openFixedConversation(url) {
     await page.waitForSelector("[data-turn-key]", { state: "attached", timeout: 15000 });
   } catch (error) {}
   await page.waitForTimeout(1000);
+
+  const archivedNotice = await readArchivedNotice();
+  if (archivedNotice.found) {
+    return {
+      ok: false,
+      reason: "CONVERSATION_ARCHIVED",
+      actual_url: page.url(),
+      notice: archivedNotice.hits,
+    };
+  }
 
   const pageText = await page.evaluate(() => (document.body.innerText || "").slice(0, 4000));
   if (

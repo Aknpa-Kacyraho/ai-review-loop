@@ -53,7 +53,7 @@ docs/reviews/<task>/
 - 文件不存在时，第一轮自动新建对话；确认用户消息发送成功后，把当前对话 URL 写回该文件，后续轮次复用。
 - 指定或切换固定对话：把 `review-conversation.json` 写成 `{"url": "https://chatgpt.com/c/<id>"}`；删除该文件或写成 `{"mode": "new"}` 则下一轮新建并记住新对话。该文件在 `%TEMP%` 下，是本机共用的固定对话；需要按项目隔离时，运行前改写成该项目的对话 URL。
 - 固定对话不要求为空。每轮仍用唯一的 `REVIEW_RUN_ID` / `PACKET_END` 定位本轮 exchange，历史轮次不会混入。
-- 固定对话加载失败（重定向、无法加载、composer 缺失）或上下文已满（页面出现长度上限/上下文窗口已满提示）时自动新建对话继续，并在 `review-run.json` 记录 `conversation_fallback_reason`（上下文满为 `CONVERSATION_CONTEXT_FULL`）；只有新对话确认发送后才覆盖 `review-conversation.json`，发送失败不会丢失原记录。
+- 固定对话加载失败（重定向、无法加载、composer 缺失）、已归档或上下文已满（页面出现长度上限/上下文窗口已满提示）时自动新建对话继续，并在 `review-run.json` 记录 `conversation_fallback_reason`（已归档为 `CONVERSATION_ARCHIVED`，上下文满为 `CONVERSATION_CONTEXT_FULL`）；只有新对话确认发送后才覆盖 `review-conversation.json`，发送失败不会丢失原记录。检测到已归档时不会取消归档或修改原对话。
 - 发送过程中才触发上下文满：如果消息未发出（composer 仍保留内容）或助手只返回上限提示，会自动新建对话并重试一次；若新对话仍满、等待期间才出现上限提示或无法确认消息未发出，则返回 `CONTEXT_LIMIT_REACHED`，不会在状态不明时重发。
 - 固定对话会累积上下文；上下文满时脚本会自动切换新对话，也可按上面的方式手动切换。每轮评审包仍自带完整上下文，不依赖网页残留上下文。
 
@@ -82,7 +82,7 @@ docs/reviews/<task>/
    ```powershell
    browse execute --file "<skill>/scripts/chatgpt-review-attach.js" --timeoutMs=900000
    ```
-   主脚本默认打开固定对话（不要求为空）；没有记录、固定对话不可用或上下文已满时才新建对话并校验为空；发送中触发上下文满且确认消息未发出时也会自动新建并重试一次。随后写入本轮 `REVIEW_RUN_ID` / `PACKET_END`，读回 composer 校验内容，再发送并确认 user turn 包含本轮 nonce；随后用 `[data-final-response]` 出现、停止按钮消失和文本稳定判定完成。失败返回 `ok:false`，并写 `review-run.json`；不要解析空文件或不完整回复。
+   主脚本默认打开固定对话（不要求为空）；没有记录、固定对话不可用、已归档或上下文已满时才新建对话并校验为空；发送中触发上下文满且确认消息未发出时也会自动新建并重试一次。随后写入本轮 `REVIEW_RUN_ID` / `PACKET_END`，读回 composer 校验内容，再发送并确认 user turn 包含本轮 nonce；随后用 `[data-final-response]` 出现、停止按钮消失和文本稳定判定完成。失败返回 `ok:false`，并写 `review-run.json`；不要解析空文件或不完整回复。
 4. **保存回复与执行记录**：
    ```powershell
    Copy-Item "$env:TEMP\review-response.md" <task>/round-N-response.md -Force
@@ -231,6 +231,7 @@ FINAL_RATIONALE:
 
 - ChatGPT 免费版有消息/附件额度；附件输入可能被禁用，脚本会返回 `UPLOAD_DISABLED`，此时手动改用纯文本入口；
 - 固定对话会持续累积消息，可能更快触发上下文长度或消息额度限制；检测到 ChatGPT 的长度上限/上下文已满提示时会自动切换新对话，但提示文案或 DOM 变化时可能漏检；需要隔离或上下文过长时也可手动切换新对话；
+- 固定对话被归档时，脚本根据归档提示自动新建对话并记录 `CONVERSATION_ARCHIVED`，不会取消归档；若 ChatGPT 修改归档提示文案或 DOM，可能漏检并按普通发送失败处理；
 - `browse` 只允许上传 TEMP 文件根目录内的附件；工作区或其他盘路径会被拒绝，必须先复制到 `$env:TEMP`；
 - 附件上传后固定等待 6 秒，只能证明浏览器接受了文件选择，不能证明服务端已完整接收；
 - DOM 可能变化；回复读取只认本轮 exchange 内的 `[data-final-response]`（回退 `[data-chatgpt-assistant-response]` / `[data-message-author-role="assistant"]`），节点不存在或归属不明时失败，不回退整页文本；

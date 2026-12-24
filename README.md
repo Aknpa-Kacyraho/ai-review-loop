@@ -8,6 +8,7 @@
 
 - **默认复用固定 ChatGPT 对话**：首次运行自动新建并记住 URL（`%TEMP%\review-conversation.json`），后续轮次继续在同一对话发送。
 - **上下文满自动新开对话**：识别 ChatGPT 的长度上限/上下文已满提示，自动新建对话并重试一次；确认消息未发出或助手只返回上限提示时才重试，不在状态不明时重发。
+- **已归档自动新开对话**：固定对话已归档时直接新建对话并继续（记录 `CONVERSATION_ARCHIVED`），不取消归档也不修改原对话。
 - **严格身份与完成判定**：每轮写入唯一 `REVIEW_RUN_ID` / `PACKET_END`，校验 composer 读回内容和 user turn，只认本轮 exchange 内的 `[data-final-response]`。
 - **结构化评审协议**：要求输出 JSON（decision、findings、test_assessment、architecture_assessment），支持旧文本协议兼容解析。
 - **验证工具链**：`validate-review.cjs`、`parse-review.cjs`、`verify-findings.cjs`、`check-review-freshness.cjs`、`build-review-manifest.cjs`、`build-history.cjs`。
@@ -48,6 +49,7 @@ browse execute --file "<skill>/scripts/chatgpt-review.js" --timeoutMs=900000
 - 指定已有对话：写入 `{"url": "https://chatgpt.com/c/<id>"}`；
 - 开新对话：删除该文件或写入 `{"mode": "new"}`；
 - 上下文满时脚本会自动切换新对话并记录 `CONVERSATION_CONTEXT_FULL`。
+- 固定对话已归档时脚本会直接新建对话并记录 `CONVERSATION_ARCHIVED`，不会取消归档或修改原对话。
 - `review-conversation.json` 损坏或读取失败时返回 `CONVERSATION_RECORD_INVALID`，不会静默覆盖原记录。
 
 ## 目录

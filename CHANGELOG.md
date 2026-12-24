@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.1 — 2026-12-24
+
+- 固定对话已归档时直接新建对话继续，并在 `review-run.json` 记录 `CONVERSATION_ARCHIVED`；不取消归档、不修改原对话，也不再等待 composer 超时或按加载失败回退。
+
 ## 0.1.0 — 2026-12-22
 
 - 初始公开发布：ChatGPT 网页独立评审闭环、JSON 评审协议、finding 核验、新鲜度检查与历史记录。
