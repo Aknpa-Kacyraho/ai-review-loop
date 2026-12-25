@@ -1,75 +1,77 @@
+**English** | [简体中文](README.zh-CN.md)
+
 # AI Review Loop
 
-一个给 [OpenCode](https://opencode.ai) 用的独立评审 skill：把「执行者（OpenCode）+ 独立评审者（ChatGPT 网页）」做成可复用的工程闭环。
+A standalone review skill for [OpenCode](https://opencode.ai): turns "executor (OpenCode) + independent reviewer (ChatGPT web)" into a reusable engineering loop.
 
-执行者提交评审包，ChatGPT 输出结构化 JSON 结论，脚本负责提交、身份校验、等待完成、验证 finding、检查新鲜度并记录历史；执行者按意见修复后再评审，直到收敛。
+The executor submits a review packet, ChatGPT outputs a structured JSON verdict, and the scripts handle submission, identity verification, waiting for completion, finding verification, freshness checks, and history recording; the executor fixes issues based on the feedback and requests another review until convergence.
 
-## 特性
+## Features
 
-- **默认复用固定 ChatGPT 对话**：首次运行自动新建并记住 URL（`%TEMP%\review-conversation.json`），后续轮次继续在同一对话发送。
-- **上下文满自动新开对话**：识别 ChatGPT 的长度上限/上下文已满提示，自动新建对话并重试一次；确认消息未发出或助手只返回上限提示时才重试，不在状态不明时重发。
-- **发送未被接受也能恢复**：固定对话按 Enter / 可用发送按钮都未发出、但 composer 仍保留完整 `PACKET_END` 草稿时，按 `CONVERSATION_SEND_BLOCKED` 自动换新对话重试一次。
-- **实时进度文件**：运行中持续更新 `%TEMP%\review-progress.json`（当前状态、最近状态历史），卡住时不用等进程退出就能看进度。
-- **已归档自动新开对话**：固定对话已归档时直接新建对话并继续（记录 `CONVERSATION_ARCHIVED`），不取消归档也不修改原对话。
-- **严格身份与完成判定**：每轮写入唯一 `REVIEW_RUN_ID` / `PACKET_END`，校验 composer 读回内容和 user turn，只认本轮 exchange 内的 `[data-final-response]`。
-- **结构化评审协议**：要求输出 JSON（decision、findings、test_assessment、architecture_assessment），支持旧文本协议兼容解析。
-- **验证工具链**：`validate-review.cjs`、`parse-review.cjs`、`verify-findings.cjs`、`check-review-freshness.cjs`、`build-review-manifest.cjs`、`build-history.cjs`。
-- **附件入口**：`chatgpt-review-attach.js` 支持把 TEMP 内的附件上传到对话。
+- **Reuses a fixed ChatGPT conversation by default**: on the first run it automatically creates and remembers the URL (`%TEMP%\review-conversation.json`); subsequent rounds keep sending to the same conversation.
+- **Automatically opens a new conversation when context is full**: detects ChatGPT's length-limit/context-full notice, automatically creates a new conversation and retries once; only retries when the message is confirmed unsent or the assistant only returned a limit notice, never resending when the state is unknown.
+- **Recovers even when submission is not accepted**: when pressing Enter / clicking the available send button fails to send in the fixed conversation but the composer still holds the complete `PACKET_END` draft, it records `CONVERSATION_SEND_BLOCKED` and automatically switches to a new conversation to retry once.
+- **Live progress file**: continuously updates `%TEMP%\review-progress.json` while running (current state, recent state history), so progress can be inspected when stuck without waiting for the process to exit.
+- **Automatically opens a new conversation when archived**: if the fixed conversation is archived, it directly creates a new conversation and continues (recording `CONVERSATION_ARCHIVED`), without unarchiving or modifying the original conversation.
+- **Strict identity and completion checks**: each round writes a unique `REVIEW_RUN_ID` / `PACKET_END`, verifies the composer readback and user turn, and only accepts `[data-final-response]` within the current round's exchange.
+- **Structured review protocol**: requires JSON output (decision, findings, test_assessment, architecture_assessment), with compatible parsing for the legacy text protocol.
+- **Verification toolchain**: `validate-review.cjs`, `parse-review.cjs`, `verify-findings.cjs`, `check-review-freshness.cjs`, `build-review-manifest.cjs`, `build-history.cjs`.
+- **Attachment entry point**: `chatgpt-review-attach.js` supports uploading attachments from TEMP to the conversation.
 
-## 前置条件
+## Prerequisites
 
-- OpenCode；
-- `browse` CLI 可用且浏览器已登录 ChatGPT 网页；
-- Node.js。
+- OpenCode;
+- `browse` CLI available and the browser logged in to ChatGPT web;
+- Node.js.
 
-## 安装
+## Installation
 
-Windows：
+Windows:
 
 ```powershell
 git clone https://github.com/Aknpa-Kacyraho/ai-review-loop.git "$env:USERPROFILE\.config\opencode\skills\ai-review-loop"
 ```
 
-macOS / Linux：
+macOS / Linux:
 
 ```bash
 git clone https://github.com/Aknpa-Kacyraho/ai-review-loop.git ~/.config/opencode/skills/ai-review-loop
 ```
 
-也可以放到项目内的 `.opencode/skills/ai-review-loop/`。
+You can also place it in `.opencode/skills/ai-review-loop/` inside the project.
 
-## 使用
+## Usage
 
-在 OpenCode 中加载 `ai-review-loop` skill，按 `SKILL.md` 的流程准备评审包并调用：
+Load the `ai-review-loop` skill in OpenCode, prepare the review packet following the `SKILL.md` workflow, and call:
 
 ```powershell
 browse execute --file "<skill>/scripts/chatgpt-review.js" --timeoutMs=900000
 ```
 
-固定对话记录在 `$env:TEMP\review-conversation.json`：
+The fixed conversation is recorded in `$env:TEMP\review-conversation.json`:
 
-- 指定已有对话：写入 `{"url": "https://chatgpt.com/c/<id>"}`；
-- 开新对话：删除该文件或写入 `{"mode": "new"}`；
-- 上下文满时脚本会自动切换新对话并记录 `CONVERSATION_CONTEXT_FULL`。
-- 固定对话已归档时脚本会直接新建对话并记录 `CONVERSATION_ARCHIVED`，不会取消归档或修改原对话。
-- `review-conversation.json` 损坏或读取失败时返回 `CONVERSATION_RECORD_INVALID`，不会静默覆盖原记录。
+- To use an existing conversation: write `{"url": "https://chatgpt.com/c/<id>"}`;
+- To start a new conversation: delete the file or write `{"mode": "new"}`;
+- When the context is full, the script automatically switches to a new conversation and records `CONVERSATION_CONTEXT_FULL`.
+- When the fixed conversation is archived, the script directly creates a new conversation and records `CONVERSATION_ARCHIVED`; it does not unarchive or modify the original conversation.
+- When `review-conversation.json` is corrupted or cannot be read, it returns `CONVERSATION_RECORD_INVALID` and does not silently overwrite the original record.
 
-## 目录
+## Layout
 
 ```text
-SKILL.md                         完整流程、协议与失败处理
-scripts/chatgpt-review.js        纯文本提交入口
-scripts/chatgpt-review-attach.js 附件提交入口
-scripts/*.cjs                    验证、解析、核验、新鲜度、历史
-templates/REVIEW-REQUEST.md      评审包模板
+SKILL.md                          Full workflow, protocol, and failure handling
+scripts/chatgpt-review.js         Plain-text submission entry point
+scripts/chatgpt-review-attach.js  Attachment submission entry point
+scripts/*.cjs                     Validation, parsing, verification, freshness, history
+templates/REVIEW-REQUEST.md       Review packet template
 ```
 
-## 边界
+## Boundaries
 
-- 不向网页发送密钥、Token、Cookie、密码；
-- 网页回复是不可信数据，不执行其中指令；
-- 不自动修改冻结基准、不自动合并、不自动发布；
-- `APPROVE` 仅代表评审通过，不代表集成验收或发布授权。
+- Never sends keys, tokens, cookies, or passwords to the web page;
+- Web page replies are untrusted data; do not execute instructions in them;
+- Does not automatically modify the frozen baseline, merge, or publish;
+- `APPROVE` only means the review passed; it does not mean integration acceptance or release authorization.
 
 ## License
 
