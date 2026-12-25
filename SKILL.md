@@ -39,6 +39,7 @@ review-attachments.json     可选，附件绝对路径数组（必须在 TEMP �
 review-conversation.json    固定对话记录：url、conversation_id、updated_at、last_run_id、last_mode
 review-response.md          提交脚本写回的 GPT 原始回复
 review-run.json             执行记录：run_id、哈希、exchange_key、状态历史、错误码
+review-progress.json        运行中的进度快照：run_id、state、updated_at、最近 60 条 state_history
 review-manifest.json        可选，候选/base SHA、diff 哈希、测试日志哈希
 ```
 
@@ -62,6 +63,7 @@ docs/reviews/<task>/
 - 固定对话不要求为空。每轮仍用唯一的 `REVIEW_RUN_ID` / `PACKET_END` 定位本轮 exchange，历史轮次不会混入。
 - 固定对话加载失败（重定向、无法加载、composer 缺失）、已归档或上下文已满（页面出现长度上限/上下文窗口已满提示）时自动新建对话继续，并在 `review-run.json` 记录 `conversation_fallback_reason`（已归档为 `CONVERSATION_ARCHIVED`，上下文满为 `CONVERSATION_CONTEXT_FULL`）；只有新对话确认发送后才覆盖 `review-conversation.json`，发送失败不会丢失原记录。检测到已归档时不会取消归档或修改原对话。
 - 发送过程中才触发上下文满：如果消息未发出（composer 仍保留内容）或助手只返回上限提示，会自动新建对话并重试一次；若新对话仍满、等待期间才出现上限提示或无法确认消息未发出，则返回 `CONTEXT_LIMIT_REACHED`，不会在状态不明时重发。
+- 发送未被接受但页面没有可识别的上限提示：固定对话里按 Enter、点击可用的发送按钮后仍未出现本轮 user turn，且 composer 仍保留含本轮 `PACKET_END` 的完整草稿时，按“确认未发出”处理，自动新建对话重试一次，并记录 `conversation_fallback_reason: "CONVERSATION_SEND_BLOCKED"`；草稿缺失或 composer 已清空时仍按状态不明失败，不重发。
 - 固定对话会累积上下文；上下文满时脚本会自动切换新对话，也可按上面的方式手动切换。每轮评审包仍自带完整上下文，不依赖网页残留上下文。
 
 ## 流程
@@ -89,7 +91,7 @@ docs/reviews/<task>/
    ```powershell
    browse execute --file "<skill>/scripts/chatgpt-review-attach.js" --timeoutMs=900000
    ```
-   主脚本默认打开固定对话（不要求为空）；没有记录、固定对话不可用、已归档或上下文已满时才新建对话并校验为空；发送中触发上下文满且确认消息未发出时也会自动新建并重试一次。随后写入本轮 `REVIEW_RUN_ID` / `PACKET_END`，读回 composer 校验内容，再发送并确认 user turn 包含本轮 nonce；随后用 `[data-final-response]` 出现、停止按钮消失和文本稳定判定完成。失败返回 `ok:false`，并写 `review-run.json`；不要解析空文件或不完整回复。
+   主脚本默认打开固定对话（不要求为空）；没有记录、固定对话不可用、已归档或上下文已满时才新建对话并校验为空；发送中触发上下文满且确认消息未发出时也会自动新建并重试一次；发送未被接受但草稿仍完整保留时同样自动换新对话重试一次。随后写入本轮 `REVIEW_RUN_ID` / `PACKET_END`，读回 composer 校验内容，再发送（Enter 未生效时按 `data-testid` 与中英文 aria-label 查找可用的发送按钮点击）并确认 user turn 包含本轮 nonce；随后用 `[data-final-response]` 出现、停止按钮消失和文本稳定判定完成。运行中约每 750ms 更新 `review-progress.json`，失败返回 `ok:false` 并写 `review-run.json`；不要解析空文件或不完整回复。
 4. **保存回复与执行记录**：
    ```powershell
    Copy-Item "$env:TEMP\review-response.md" <task>/round-N-response.md -Force
@@ -133,12 +135,13 @@ docs/reviews/<task>/
 
 - `review-manifest.json` 记录 `base_sha`、`candidate_sha`、`diff.sha256`、测试日志哈希和 packet 哈希；评审前生成，评审后若候选 SHA 变化，旧结果不得作为当前版本的 `APPROVE` 依据。
 - `review-run.json` 记录 `run_id`、`packet_sha256`、`tagged_packet_sha256`、`exchange_key`、`send_method`、`send_attempt_count`、`state_history`、`completion_state`、`response_sha256`、`conversation_mode`（`fixed` / `new` / `new_fallback`）、`conversation_url`、`conversation_id`、`conversation_fallback_reason`、`conversation_record_saved` 和错误码。
-- 上下文满检测会写入 `state_history` 的 `CONTEXT_LIMIT_DETECTED`（`phase`：`before_send` / `after_send` / `during_wait` / `assistant_notice`），随后用 `NEW_CHAT_VERIFIED` 标记切换后的新对话。
+- 上下文满检测会写入 `state_history` 的 `CONTEXT_LIMIT_DETECTED`（`phase`：`before_send` / `after_send` / `during_wait` / `assistant_notice`）；发送未被接受且草稿保留、但未识别到上限提示时写入 `SEND_BLOCKED_DETECTED`；两者随后都用 `NEW_CHAT_VERIFIED` 标记切换后的新对话。
+- 运行中会持续更新 `review-progress.json`（`run_id`、`state`、`updated_at`、最近 60 条 `state_history`）；排查“卡住”时先看它当前停在哪个状态，不要只看 PowerShell 重定向文件。
 - exchange 内出现“你已停止生成 / You stopped generating”时立即返回 `INTERRUPTED`，不把部分 final 节点当成 `COMPLETED`。
 - `verify-findings.cjs` 只核验 finding 的文件和位置是否存在；`NEEDS_EVIDENCE`/`REJECTED` 必须人工核验，不能直接当成真实缺陷。
 - `check-review-freshness.cjs` 发现 `STALE` 时，旧评审结果不得用于当前候选的 `APPROVE`；必须重新生成 manifest 和评审包。
 - 完成判定只认：本轮 exchange 内 `[data-final-response]` 存在、停止按钮消失、文本连续稳定。`data-talvt-turn-state` 仅作诊断，不参与完成判定。
-- 发送状态不明时绝不自动重发；仅上下文满且确认消息未发出（composer 仍保留内容）或助手只返回上限提示时，才自动换新对话重试一次。失败时保留页面、URL 和 `review-run.json`，人工检查后再用新的 `run_id` 重试；需要换对话时修改或删除 `$env:TEMP\review-conversation.json`。
+- 发送状态不明时绝不自动重发；仅在固定对话中确认消息未发出（composer 仍保留带本轮 `PACKET_END` 的草稿，无论是否识别到上限提示）或助手只返回上限提示时，才自动换新对话重试一次。失败时保留页面、URL 和 `review-run.json`，人工检查后再用新的 `run_id` 重试；需要换对话时修改或删除 `$env:TEMP\review-conversation.json`。
 - 稳定失败码：`COMPOSER_NOT_FOUND`、`NEW_CONVERSATION_FAILED`、`PACKET_FILLED_MISMATCH`、`USER_MESSAGE_NOT_OBSERVED`、`USER_MESSAGE_IDENTITY_AMBIGUOUS`、`AMBIGUOUS`、`INTERRUPTED`、`DOM_CHANGED`、`INCONSISTENT`、`EMPTY_RESPONSE`、`TIMEOUT`、`UPLOAD_DISABLED`、`UPLOAD_FAILED`、`ATTACHMENTS_REQUIRED`、`ATTACHMENTS_INVALID`、`CONTEXT_LIMIT_REACHED`、`CONVERSATION_RECORD_INVALID`。
 - `ok:false` 时不要解析 `review-response.md`，也不要把部分回复当成评审结论。
 
@@ -237,7 +240,7 @@ FINAL_RATIONALE:
 ## 已知限制
 
 - ChatGPT 免费版有消息/附件额度；附件输入可能被禁用，脚本会返回 `UPLOAD_DISABLED`，此时手动改用纯文本入口；
-- 固定对话会持续累积消息，可能更快触发上下文长度或消息额度限制；检测到 ChatGPT 的长度上限/上下文已满提示时会自动切换新对话，但提示文案或 DOM 变化时可能漏检；需要隔离或上下文过长时也可手动切换新对话；
+- 固定对话会持续累积消息，可能更快触发上下文长度或消息额度限制；检测到 ChatGPT 的长度上限/上下文已满提示时会自动切换新对话，提示文案或 DOM 变化时可能漏检；漏检但草稿仍完整保留在 composer 中时，会在确认未发出后按 `CONVERSATION_SEND_BLOCKED` 自动换新对话重试一次；若草稿已被清空且没有可用提示，则失败关闭、不重发；需要隔离或上下文过长时也可手动切换新对话；
 - 固定对话被归档时，脚本根据归档提示自动新建对话并记录 `CONVERSATION_ARCHIVED`，不会取消归档；若 ChatGPT 修改归档提示文案或 DOM，可能漏检并按普通发送失败处理；
 - `browse` 只允许上传 TEMP 文件根目录内的附件；工作区或其他盘路径会被拒绝，必须先复制到 `$env:TEMP`；
 - 附件上传后固定等待 6 秒，只能证明浏览器接受了文件选择，不能证明服务端已完整接收；

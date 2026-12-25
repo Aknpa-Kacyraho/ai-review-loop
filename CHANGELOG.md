@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.2 — 2026-12-25
+
+- 固定对话发送未被接受（Enter 与发送按钮均未产生本轮 user turn）但 composer 仍完整保留 `PACKET_END` 草稿时，自动新建对话重试一次并记录 `CONVERSATION_SEND_BLOCKED` / `SEND_BLOCKED_DETECTED`，不再只依赖页面上限提示；草稿缺失或 composer 已清空时仍失败关闭、不重发。
+- 发送按钮兜底支持 `data-testid="send-button"` / `composer-send-button` 与中英文 aria-label，并只点击可见且可用的按钮。
+- 扩充中英文上下文已满/对话已满文案检测，收紧 `is full` 匹配避免普通文本误判。
+- 运行中约每 750ms 写入 `review-progress.json`（当前状态与最近 60 条 `state_history`），便于实时排查发送或等待卡在哪一步。
+- `chatgpt-review.js` 与 `chatgpt-review-attach.js` 同步上述改动。
+
 ## 0.1.1 — 2026-12-24
 
 - 固定对话已归档时直接新建对话继续，并在 `review-run.json` 记录 `CONVERSATION_ARCHIVED`；不取消归档、不修改原对话，也不再等待 composer 超时或按加载失败回退。

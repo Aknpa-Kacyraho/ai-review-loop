@@ -4,6 +4,7 @@ const packet = await files.read("review-packet.md", "utf8");
 
 const STARTED_AT = new Date().toISOString();
 const stateHistory = [];
+let lastProgressWriteAt = 0;
 let runId = "";
 let exchangeKey = "";
 let packetSha256 = "";
@@ -22,12 +23,36 @@ let conversationFallbackReason = "";
 let conversationRecordSaved = false;
 let newChatButton = "";
 
-function pushState(state, detail = {}) {
+async function writeProgressSnapshot() {
+  lastProgressWriteAt = Date.now();
+  try {
+    await files.write(
+      "review-progress.json",
+      JSON.stringify(
+        {
+          schema_version: 1,
+          run_id: runId || null,
+          updated_at: new Date().toISOString(),
+          state: stateHistory.length ? stateHistory[stateHistory.length - 1].state : null,
+          conversation_mode: conversationMode || null,
+          conversation_url: conversationUrl || null,
+          state_history: stateHistory.slice(-60),
+        },
+        null,
+        2
+      ),
+      "utf8"
+    );
+  } catch (error) {}
+}
+
+async function pushState(state, detail = {}) {
   stateHistory.push({
     t: Date.now(),
     state,
     ...detail,
   });
+  if (Date.now() - lastProgressWriteAt >= 750) await writeProgressSnapshot();
 }
 
 function normalizeLines(text) {
@@ -50,11 +75,15 @@ function cleanReply(text) {
 const CONTEXT_LIMIT_PATTERN_SOURCE =
   "You(?:['’]ve| have) reached the maximum length for this (?:conversation|chat)|" +
   "You(?:['’]ve| have) reached the length limit for this (?:conversation|chat)|" +
+  "You(?:['’]ve| have) reached the (?:maximum |message )?limit for this (?:conversation|chat)|" +
   "maximum length for this (?:conversation|chat)|" +
   "This conversation has reached its maximum length|" +
+  "This (?:conversation|chat) (?:has )?(?:reached|hit) (?:its|the) (?:maximum|max|length) (?:length|limit)|" +
+  "This (?:conversation|chat) is (?:too long|full)(?=\\s*(?:[.!。！]|$))|" +
   "This conversation is too long|" +
   "We couldn(?:['’])?t continue this conversation|" +
-  "Start a new chat to keep going|" +
+  "Start a new (?:chat|conversation) to (?:keep going|continue)|" +
+  "(?:conversation|chat) (?:is )?full(?=\\s*(?:[.!。！]|$))|" +
   "Context window full|Chat memory full|" +
   "conversation (?:is |has become )?too long|" +
   "conversation (?:has )?reached (?:its|the) (?:maximum|max) (?:length|context)|" +
@@ -63,6 +92,8 @@ const CONTEXT_LIMIT_PATTERN_SOURCE =
   "message you submitted was too long|" +
   "已达到此对话的长度上限|达到此对话的长度上限|此对话已达到长度上限|" +
   "此对话已达到最大长度|达到最大长度|对话长度上限|" +
+  "此对话已达(?:到)?上限|对话已达(?:到)?上限|已达到此对话的消息上限|此对话的消息数量已达上限|" +
+  "此(?:对话|聊天)已满|当前(?:对话|聊天)已满|该(?:对话|聊天)已满|" +
   "上下文窗口已满|对话记忆已满|上下文已满|对话已满|对话过长|对话太长";
 
 function looksLikeReviewPayload(text) {
@@ -231,11 +262,41 @@ async function readArchivedNotice() {
   }
 }
 
-async function readComposerLen() {
-  return await page.evaluate(() => {
+async function readComposerState(runId) {
+  return await page.evaluate((id) => {
     const composer = document.querySelector('div[contenteditable="true"]');
-    return composer ? (composer.innerText || "").length : -1;
-  });
+    const text = composer ? (composer.innerText || "") : "";
+    return {
+      len: composer ? text.length : -1,
+      has_marker: !!id && text.includes("PACKET_END: " + id),
+    };
+  }, runId || "");
+}
+
+const SEND_BUTTON_SELECTORS = [
+  '[data-testid="send-button"]',
+  '[data-testid="composer-send-button"]',
+  'button[aria-label="Send prompt"]',
+  'button[aria-label="发送提示"]',
+  'button[aria-label="发送消息"]',
+  'button[aria-label="发送"]',
+  'button[aria-label="Send"]',
+];
+
+async function clickEnabledSendButton() {
+  for (const selector of SEND_BUTTON_SELECTORS) {
+    try {
+      const button = page.locator(selector).last();
+      if ((await button.count()) === 0) continue;
+      if (!(await button.isVisible().catch(() => false))) continue;
+      if (!(await button.isEnabled().catch(() => false))) continue;
+      await button.click({ timeout: 5000 });
+      return { clicked: true, selector };
+    } catch (error) {
+      console.log("send button candidate skipped: " + selector + " " + String(error));
+    }
+  }
+  return { clicked: false, selector: "" };
 }
 
 function extractConversationId(value) {
@@ -471,7 +532,11 @@ async function openNewConversation() {
   return { ok: true, button, state };
 }
 
-async function switchToNewConversationForContextLimit(phase, detail = {}) {
+async function switchToNewConversationForFallback(
+  phase,
+  detail = {},
+  fallbackReason = "CONVERSATION_CONTEXT_FULL"
+) {
   const opened = await openNewConversation();
   if (!opened.ok) return opened;
   newChatButton = opened.button;
@@ -491,15 +556,15 @@ async function switchToNewConversationForContextLimit(phase, detail = {}) {
     };
   }
   conversationMode = "new_fallback";
-  conversationFallbackReason = "CONVERSATION_CONTEXT_FULL";
+  conversationFallbackReason = fallbackReason;
   conversationRecordSaved = false;
   exchangeKey = "";
   userMessageConfirmed = false;
   packetVerified = false;
   sendMethod = "";
   sendAttempts = 0;
-  pushState("NEW_CHAT_VERIFIED", {
-    reason: "CONVERSATION_CONTEXT_FULL",
+  await pushState("NEW_CHAT_VERIFIED", {
+    reason: fallbackReason,
     phase,
     turns: baseline.turns,
     finals: baseline.finals,
@@ -690,11 +755,12 @@ async function writeRunRecord(result) {
     ...result,
   };
   await files.write("review-run.json", JSON.stringify(record, null, 2), "utf8");
+  await writeProgressSnapshot();
   return record;
 }
 
 async function fail(code, detail = {}) {
-  pushState(code, detail);
+  await pushState(code, detail);
   let url = "";
   try { url = page.url(); } catch (error) {}
   let pageHint = "";
@@ -757,7 +823,7 @@ async function sendPacketAndWaitForExchange() {
     };
   }
   packetVerified = true;
-  pushState("PACKET_VERIFIED", {
+  await pushState("PACKET_VERIFIED", {
     packet_chars: taggedPacket.length,
     readback_chars: readback.length,
     lines: actualNormalized.split("\n").length,
@@ -773,12 +839,11 @@ async function sendPacketAndWaitForExchange() {
   if (userExchange.count === 0) {
     contextNotice = await readContextLimitNotice();
     if (!contextNotice.found) {
-      const composerLen = await readComposerLen();
-      if (composerLen > 0) {
-        const button = page.locator('button[aria-label="发送"], button[aria-label="Send"]').last();
-        if ((await button.count()) > 0 && await button.isEnabled()) {
-          await button.click();
-          sendMethod = "button";
+      const composerState = await readComposerState(runId);
+      if (composerState.len > 0) {
+        const clicked = await clickEnabledSendButton();
+        if (clicked.clicked) {
+          sendMethod = "button:" + clicked.selector;
           sendAttempts = 2;
         }
       }
@@ -804,7 +869,11 @@ async function sendPacketAndWaitForExchange() {
   }
 
   if (userExchange.count === 0) {
-    const composerLen = await readComposerLen();
+    const composerState = await readComposerState(runId);
+    if (!contextNotice || !contextNotice.found) {
+      contextNotice = await readContextLimitNotice();
+    }
+    const draftRetained = composerState.has_marker && composerState.len > 0;
     if (contextNotice && contextNotice.found) {
       return {
         ok: false,
@@ -813,7 +882,8 @@ async function sendPacketAndWaitForExchange() {
         detail: {
           phase: "after_send",
           notice: contextNotice.hits,
-          composer_len: composerLen,
+          composer_len: composerState.len,
+          draft_retained: draftRetained,
           send_method: sendMethod,
           send_attempt_count: sendAttempts,
         },
@@ -822,10 +892,13 @@ async function sendPacketAndWaitForExchange() {
     return {
       ok: false,
       code: "USER_MESSAGE_NOT_OBSERVED",
+      sendBlocked: draftRetained,
       detail: {
+        phase: "after_send",
         send_method: sendMethod,
         send_attempt_count: sendAttempts,
-        composer_len: composerLen,
+        composer_len: composerState.len,
+        draft_retained: draftRetained,
       },
     };
   }
@@ -843,7 +916,7 @@ async function sendPacketAndWaitForExchange() {
 
   exchangeKey = userExchange.matches[0].key;
   userMessageConfirmed = true;
-  pushState("USER_MESSAGE_CONFIRMED", {
+  await pushState("USER_MESSAGE_CONFIRMED", {
     exchange_key: exchangeKey,
     user_text_len: userExchange.matches[0].textLen,
     send_method: sendMethod,
@@ -856,7 +929,7 @@ async function sendPacketAndWaitForExchange() {
       conversationUrl = sentUrl;
       conversationId = extractConversationId(sentUrl);
       conversationRecordSaved = await saveConversationRecord(conversationUrl, conversationMode);
-      pushState("CONVERSATION_RECORD_SAVED", {
+      await pushState("CONVERSATION_RECORD_SAVED", {
         conversation_id: conversationId,
         conversation_url: conversationUrl,
         saved: conversationRecordSaved,
@@ -923,7 +996,7 @@ async function waitForAssistantResponse() {
       let phase = "WAITING_FOR_ASSISTANT";
       if (final && final.textLen > 0 && sample.stopCount === 0) phase = "FINAL_CANDIDATE";
       else if (sample.stopCount > 0 || sample.exchangeTextLen > 0) phase = "ASSISTANT_ACTIVE";
-      pushState(phase, {
+      await pushState(phase, {
         stop_count: sample.stopCount,
         final_count: sample.finalCount,
         final_text_len: final?.textLen || 0,
@@ -949,7 +1022,7 @@ async function waitForAssistantResponse() {
         }
         if (stable > 0 && !settlingLogged) {
           settlingLogged = true;
-          pushState("SETTLING", {
+          await pushState("SETTLING", {
             stable,
             stop_count: sample.stopCount,
             final_count: sample.finalCount,
@@ -1039,7 +1112,7 @@ if (storedConversationUrl) {
     conversationUrl = fixed.actual_url || storedConversationUrl;
     conversationId = extractConversationId(conversationUrl);
     baseline = fixed.state;
-    pushState("FIXED_CONVERSATION_VERIFIED", {
+    await pushState("FIXED_CONVERSATION_VERIFIED", {
       conversation_id: conversationId,
       conversation_url: conversationUrl,
       turns: baseline.turns,
@@ -1048,7 +1121,7 @@ if (storedConversationUrl) {
     });
   } else {
     conversationFallbackReason = fixed.reason;
-    pushState("FIXED_CONVERSATION_FALLBACK", {
+    await pushState("FIXED_CONVERSATION_FALLBACK", {
       reason: fixed.reason,
       conversation_url: storedConversationUrl,
       actual_url: fixed.actual_url || "",
@@ -1056,7 +1129,7 @@ if (storedConversationUrl) {
       notice: fixed.notice || [],
     });
     if (fixed.reason === "CONVERSATION_CONTEXT_FULL") {
-      pushState("CONTEXT_LIMIT_DETECTED", {
+      await pushState("CONTEXT_LIMIT_DETECTED", {
         phase: "before_send",
         conversation_url: storedConversationUrl,
         notice: fixed.notice || [],
@@ -1077,7 +1150,7 @@ if (conversationMode !== "fixed") {
     return await fail("NEW_CONVERSATION_FAILED", { new_chat_button: newChatButton, new_chat_state: baseline });
   }
   conversationMode = storedConversationUrl ? "new_fallback" : "new";
-  pushState("NEW_CHAT_VERIFIED", {
+  await pushState("NEW_CHAT_VERIFIED", {
     turns: baseline.turns,
     finals: baseline.finals,
     userH4: baseline.userH4,
@@ -1126,7 +1199,7 @@ async function uploadAttachments() {
   try {
     await upload.setInputFiles(attachments);
     await page.waitForTimeout(6000);
-    pushState("ATTACHMENTS_UPLOADED", { attachment_count: attachments.length });
+    await pushState("ATTACHMENTS_UPLOADED", { attachment_count: attachments.length });
   } catch (error) {
     return {
       ok: false,
@@ -1139,18 +1212,18 @@ async function uploadAttachments() {
 
 let extracted = null;
 let finalText = "";
-let contextLimitRetries = 0;
+let sendFallbackRetries = 0;
 
 while (true) {
   const preSendNotice = await readContextLimitNotice();
   if (preSendNotice.found) {
-    if (conversationMode === "fixed" && contextLimitRetries === 0) {
-      contextLimitRetries++;
-      pushState("CONTEXT_LIMIT_DETECTED", {
+    if (conversationMode === "fixed" && sendFallbackRetries === 0) {
+      sendFallbackRetries++;
+      await pushState("CONTEXT_LIMIT_DETECTED", {
         phase: "before_send",
         notice: preSendNotice.hits,
       });
-      const reset = await switchToNewConversationForContextLimit("before_send", {
+      const reset = await switchToNewConversationForFallback("before_send", {
         notice: preSendNotice.hits,
       });
       if (!reset.ok) return await fail(reset.code, reset.detail);
@@ -1172,16 +1245,30 @@ while (true) {
 
   const sent = await sendPacketAndWaitForExchange();
   if (!sent.ok) {
+    const draftRetained = !!(sent.detail && sent.detail.draft_retained === true);
+    const sendBlocked =
+      sent.code === "USER_MESSAGE_NOT_OBSERVED" && sent.sendBlocked === true && draftRetained;
     const canRetry =
-      sent.contextLimit &&
       conversationMode === "fixed" &&
-      contextLimitRetries === 0 &&
+      sendFallbackRetries === 0 &&
       sent.detail &&
-      sent.detail.composer_len > 0;
+      sent.detail.composer_len > 0 &&
+      (sent.contextLimit || sendBlocked);
     if (canRetry) {
-      contextLimitRetries++;
-      pushState("CONTEXT_LIMIT_DETECTED", { ...sent.detail, run_id: runId });
-      const reset = await switchToNewConversationForContextLimit(sent.detail.phase, sent.detail);
+      sendFallbackRetries++;
+      const fallbackReason = sent.contextLimit
+        ? "CONVERSATION_CONTEXT_FULL"
+        : "CONVERSATION_SEND_BLOCKED";
+      if (sent.contextLimit) {
+        await pushState("CONTEXT_LIMIT_DETECTED", { ...sent.detail, run_id: runId });
+      } else {
+        await pushState("SEND_BLOCKED_DETECTED", { ...sent.detail, run_id: runId });
+      }
+      const reset = await switchToNewConversationForFallback(
+        sent.detail.phase,
+        sent.detail,
+        fallbackReason
+      );
       if (!reset.ok) return await fail(reset.code, reset.detail);
       continue;
     }
@@ -1195,11 +1282,11 @@ while (true) {
       replied.detail &&
       replied.detail.phase === "assistant_notice" &&
       conversationMode === "fixed" &&
-      contextLimitRetries === 0
+      sendFallbackRetries === 0
     ) {
-      contextLimitRetries++;
-      pushState("CONTEXT_LIMIT_DETECTED", { ...replied.detail, run_id: runId });
-      const reset = await switchToNewConversationForContextLimit(replied.detail.phase, replied.detail);
+      sendFallbackRetries++;
+      await pushState("CONTEXT_LIMIT_DETECTED", { ...replied.detail, run_id: runId });
+      const reset = await switchToNewConversationForFallback(replied.detail.phase, replied.detail);
       if (!reset.ok) return await fail(reset.code, reset.detail);
       continue;
     }
@@ -1213,7 +1300,7 @@ while (true) {
 
 const responseSha256 = await sha256(finalText);
 await files.write("review-response.md", finalText, "utf8");
-pushState("COMPLETED", {
+await pushState("COMPLETED", {
   response_chars: finalText.length,
   response_sha256: responseSha256,
   stop_count: extracted.stopCount,
@@ -1250,9 +1337,9 @@ await writeRunRecord({
   send_method: sendMethod,
   send_attempt_count: sendAttempts,
   user_message_confirmed: userMessageConfirmed,
+  attachment_count: attachments.length,
   assistant_count_before: baseline.finals,
   assistant_count_after: extracted.finalCount,
-  attachment_count: attachments.length,
   response_chars: finalText.length,
   response_sha256: responseSha256,
   error: null,

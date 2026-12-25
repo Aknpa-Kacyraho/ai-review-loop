@@ -8,6 +8,8 @@
 
 - **默认复用固定 ChatGPT 对话**：首次运行自动新建并记住 URL（`%TEMP%\review-conversation.json`），后续轮次继续在同一对话发送。
 - **上下文满自动新开对话**：识别 ChatGPT 的长度上限/上下文已满提示，自动新建对话并重试一次；确认消息未发出或助手只返回上限提示时才重试，不在状态不明时重发。
+- **发送未被接受也能恢复**：固定对话按 Enter / 可用发送按钮都未发出、但 composer 仍保留完整 `PACKET_END` 草稿时，按 `CONVERSATION_SEND_BLOCKED` 自动换新对话重试一次。
+- **实时进度文件**：运行中持续更新 `%TEMP%\review-progress.json`（当前状态、最近状态历史），卡住时不用等进程退出就能看进度。
 - **已归档自动新开对话**：固定对话已归档时直接新建对话并继续（记录 `CONVERSATION_ARCHIVED`），不取消归档也不修改原对话。
 - **严格身份与完成判定**：每轮写入唯一 `REVIEW_RUN_ID` / `PACKET_END`，校验 composer 读回内容和 user turn，只认本轮 exchange 内的 `[data-final-response]`。
 - **结构化评审协议**：要求输出 JSON（decision、findings、test_assessment、architecture_assessment），支持旧文本协议兼容解析。
